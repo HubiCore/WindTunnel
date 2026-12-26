@@ -1,0 +1,8 @@
+# Pokrycie kodu, profilowanie alokacji
+*.jl.cov
+*.jl.*.cov
+*.jl.mem
+
+# Lokalne ustawienia
+LocalPreferences.toml
+.vscode/
