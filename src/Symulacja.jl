@@ -1,5 +1,5 @@
 using GLMakie
-using GLMakie.Makie.LinearAlgebra: norm
+using GLMakie.Makie.LinearAlgebra: cross, norm
 
 const NX, NY, NZ = 96, 48, 48
 const C = ((0, 0, 0), (1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1),
@@ -165,14 +165,115 @@ function frame!(g, f, vel, solid, links, U)
     g, f, F, diff, trace(vel, solid, U)...
 end
 
+# --- modele ---
+
+const MODELS = joinpath(@__DIR__, "..", "modele")   # tu wrzuć pliki .stl
+const SPHERE = "kula"
+const FRONT = 20f0                    # x, w którym zaczyna się model
+const MAX_SIZE = Vec3f(40, 20, 20)    # największy rozmiar modelu w komórkach
+
+# kula o promieniu 8
+sphere() = [(x-28)^2+(y-24)^2+(z-24)^2 <= 64 for x in 1:NX, y in 1:NY, z in 1:NZ]
+
+# trójkąty z pliku STL
+function load_stl(path)
+    m = GLMakie.FileIO.load(path)
+    ps = Makie.GeometryBasics.coordinates(m)
+    [map(i -> Vec3f(ps[i]), Tuple(Makie.GeometryBasics.value.(t))) for t in Makie.GeometryBasics.faces(m)]
+end
+
+# obrót o 90° wokół osi 1, 2 lub 3
+function rotate90(tris, axis)
+    b, c = mod1(axis+1, 3), mod1(axis+2, 3)
+    turn(v) = Vec3f(ntuple(k -> k == b ? -v[c] : k == c ? v[b] : v[k], 3))
+    [turn.(t) for t in tris]
+end
+
+# skaluje model z zachowaniem proporcji i ustawia go w tunelu
+function fit(tris)
+    lo = reduce((a, t) -> min.(a, t...), tris; init=Vec3f(Inf))
+    hi = reduce((a, t) -> max.(a, t...), tris; init=Vec3f(-Inf))
+    size = hi - lo
+    all(isfinite, size) && maximum(size) > 0 || error("plik nie zawiera poprawnego modelu")
+    k = minimum(MAX_SIZE ./ max.(size, 1f-6*maximum(size)))
+    shift = Vec3f(FRONT, NY/2, NZ/2) - k*Vec3f(lo[1], (lo[2]+hi[2])/2, (lo[3]+hi[3])/2)
+    [map(v -> k*v + shift, t) for t in tris]
+end
+
+# Zamienia trójkąty na komórki. Wzdłuż każdej osi puszcza promienie przez środki
+# komórek; wnętrze leży między kolejnymi przecięciami. O wyniku decyduje większość
+# osi, więc drobne dziury w siatce nie psują modelu.
+function voxelize(tris)
+    dims = (NX, NY, NZ)
+    votes = zeros(Int8, dims)
+    thin = zeros(Bool, dims)          # ścianki cieńsze niż komórka
+    for a in 1:3
+        b, c = mod1(a+1, 3), mod1(a+2, 3)
+        cell(i, j, k) = CartesianIndex(ntuple(d -> d == a ? i : d == b ? j : k, 3))
+        # małe przesunięcie, żeby promień nie trafiał dokładnie w krawędzie
+        eb, ec = 0.00137, 0.00271
+        hits = [Float64[] for _ in 1:dims[b], _ in 1:dims[c]]
+        for (p, q, r) in tris
+            pb, pc, qb, qc, rb, rc = Float64.((p[b], p[c], q[b], q[c], r[b], r[c]))
+            area = (qb-pb)*(rc-pc) - (qc-pc)*(rb-pb)
+            area == 0 && continue
+            js = max(1, floor(Int, min(pb,qb,rb))):min(dims[b], ceil(Int, max(pb,qb,rb))+1)
+            ks = max(1, floor(Int, min(pc,qc,rc))):min(dims[c], ceil(Int, max(pc,qc,rc))+1)
+            for k in ks, j in js
+                u, v = j-0.5+eb, k-0.5+ec
+                wq = ((u-pb)*(rc-pc) - (v-pc)*(rb-pb))/area
+                wr = ((qb-pb)*(v-pc) - (qc-pc)*(u-pb))/area
+                wq >= 0 && wr >= 0 && wq+wr <= 1 || continue
+                push!(hits[j,k], p[a] + wq*(q[a]-p[a]) + wr*(r[a]-p[a]))
+            end
+        end
+        for k in 1:dims[c], j in 1:dims[b]
+            h = sort!(hits[j,k])
+            isodd(length(h)) && continue              # dziura w siatce: oś nie głosuje
+            for i in 1:dims[a]
+                votes[cell(i,j,k)] += isodd(count(<(i-0.5), h)) ? 1 : -1
+            end
+            for n in 1:2:length(h)
+                if floor(h[n]+0.5) == floor(h[n+1]+0.5)   # między nimi nie ma środka komórki
+                    thin[cell(clamp(ceil(Int, (h[n]+h[n+1])/2), 1, dims[a]), j, k)] = true
+                end
+            end
+        end
+    end
+    solid = (votes .> 0) .| thin
+    any(solid) || error("model jest pusty")
+    Array{Bool,3}(solid)
+end
+
+# gładka kula do wyświetlania (środek komórki i leży w i-0.5)
+function sphere_mesh()
+    m = Makie.GeometryBasics.normal_mesh(Makie.Tessellation(Sphere(Point3f(27.5, 23.5, 23.5), 8f0), 64))
+    ps = Makie.GeometryBasics.coordinates(m)
+    display_mesh([map(i -> Vec3f(ps[i]), Tuple(Makie.GeometryBasics.value.(t))) for t in Makie.GeometryBasics.faces(m)])
+end
+
+# siatka do wyświetlania; każda ściana ma własną normalną, więc krawędzie są ostre
+function display_mesh(tris)
+    GB = Makie.GeometryBasics
+    ps = [Point3f(v) for t in tris for v in t]
+    ns = Vec3f[]
+    for (p, q, r) in tris
+        n = cross(q-p, r-p)
+        l = norm(n)
+        append!(ns, fill(l > 0 ? n/l : Vec3f(0, 0, 1), 3))
+    end
+    GB.Mesh(ps, [GB.GLTriangleFace(3k-2, 3k-1, 3k) for k in eachindex(tris)]; normal=ns)
+end
+
+# stan początkowy przepływu wokół modelu
+function setup(solid, U)
+    f = init(U)
+    vel = [s ? Vec3f(0) : Vec3f(U, 0, 0) for s in solid]
+    (; solid, A=count(any(solid, dims=1)), links=wall_links(solid), f, g=copy(f), vel)
+end
+
 function main()
-    # model: kula o promieniu 8
-    solid = [(x-28)^2+(y-24)^2+(z-24)^2 <= 64 for x in 1:NX, y in 1:NY, z in 1:NZ]
-    A = count(any(solid, dims=1))   # pole czołowe
-    links = wall_links(solid)
-    f = init(0.08f0)
-    g = copy(f)
-    vel = [s ? Vec3f(0) : Vec3f(0.08, 0, 0) for s in solid]
+    (; solid, A, links, f, g, vel) = setup(sphere(), 0.08f0)
 
     fig = Figure(size=(1000, 700))
     title = Observable("Cd = -")
@@ -184,8 +285,8 @@ function main()
     volume!(ax, data; algorithm=:absorption, absorption=4f0, transparency=true,
         colorrange=(0, 0.08),
         colormap=[(:blue, 0.0), (:cyan, 0.3), (:red, 1.0)])
-    pts = [Point3f(I.I .- 0.5) for I in findall(solid)]
-    meshscatter!(ax, pts; markersize=0.7, color=:gray)
+    model = Observable(sphere_mesh())
+    mesh!(ax, model; color=:gray, backlight=1f0)   # backlight: pliki STL miewają odwrócone ściany
 
     line_pts, line_colors = Observable.(trace(vel, solid, 0.08f0))
     wind = lines!(ax, line_pts; color=line_colors, colorrange=(0, 1.3),
@@ -198,9 +299,54 @@ function main()
         width=150, tellwidth=false)
     running = Observable(false)
     on(_ -> running[] = !running[], btn.clicks)
+
+    # wybór modelu: lista z folderu modele/ albo plik .stl upuszczony na okno
+    row = GridLayout(fig[4, 1], tellwidth=false)
+    isstl(p) = endswith(lowercase(p), ".stl")
+    files = isdir(MODELS) ? filter(isstl, readdir(MODELS; join=true)) : String[]
+    options = [(SPHERE, SPHERE); [(basename(p), p) for p in files]]
+    Label(row[1, 1], "Model:")
+    menu = Menu(row[1, 2]; options, default=SPHERE, width=250)
+    status = Observable("Przeciągnij plik .stl na okno, aby go dodać")
+    Label(fig[5, 1], status, tellwidth=false)
+
+    # zmiany wykonuje pętla główna, żeby nie ruszać danych w trakcie obliczeń
+    tris = nothing                    # trójkąty bieżącego modelu (nothing = kula)
+    todo = Function[]
+    on(menu.selection) do path
+        path === nothing || push!(todo, () -> path == SPHERE ? nothing : load_stl(path))
+    end
+    for (k, name) in enumerate(("X", "Y", "Z"))
+        b = Button(row[1, 2+k], label="Obróć $name")
+        on(_ -> push!(todo, () -> tris === nothing ? nothing : rotate90(tris, k)), b.clicks)
+    end
+    on(events(fig).dropped_files) do dropped
+        for p in filter(isstl, dropped)
+            any(o -> o[2] == p, options) || push!(options, (basename(p), p))
+            menu.options[] = copy(options)
+            menu.i_selected[] = findfirst(o -> o[2] == p, options)
+        end
+    end
     display(fig)
 
     while events(fig).window_open[]
+        while !isempty(todo)
+            try
+                new = popfirst!(todo)()
+                fitted = new === nothing ? nothing : fit(new)
+                s = new === nothing ? sphere() : voxelize(fitted)
+                U = parse(Float32, tb.stored_string[])
+                (; solid, A, links, f, g, vel) = setup(s, U)
+                tris = new
+                model[] = new === nothing ? sphere_mesh() : display_mesh(fitted)
+                data[] = zeros(Float32, NX, NY, NZ)
+                line_pts[], line_colors[] = trace(vel, solid, U)
+                title[] = "Cd = -"
+                status[] = "Model wczytany ($(count(solid)) komórek)"
+            catch e
+                status[] = "Nie udało się wczytać modelu: " * first(sprint(showerror, e), 100)
+            end
+        end
         if running[]
             U = parse(Float32, tb.stored_string[])
             # osobne zadanie: rysowanie w głównym wątku nie wstrzymuje obliczeń
