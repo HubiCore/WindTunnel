@@ -276,7 +276,7 @@ function main()
     (; solid, A, links, f, g, vel) = setup(sphere(), 0.08f0)
 
     fig = Figure(size=(1000, 700))
-    title = Observable("Cd = -")
+    title = Observable("Współczynnik oporu: -")
     data = Observable(zeros(Float32, NX, NY, NZ))
     ax = Axis3(fig[1, 1]; title, aspect=:data,
         limits=(0, NX, 0, NY, 0, NZ))
@@ -291,7 +291,7 @@ function main()
     line_pts, line_colors = Observable.(trace(vel, solid, 0.08f0))
     wind = lines!(ax, line_pts; color=line_colors, colorrange=(0, 1.3),
         colormap=:turbo, linewidth=2)
-    Colorbar(fig[1, 2], wind; label="prędkość wiatru / U")
+    Colorbar(fig[1, 2], wind; label="prędkość powietrza / prędkość wiatru na wlocie")
 
     btn = Button(fig[2, 1], label="Start / Stop", tellwidth=false)
     poprawna(s) = (v=tryparse(Float32, s); v !== nothing && 0.02f0 <= v <= 0.1f0)
@@ -341,7 +341,7 @@ function main()
                 model[] = new === nothing ? sphere_mesh() : display_mesh(fitted)
                 data[] = zeros(Float32, NX, NY, NZ)
                 line_pts[], line_colors[] = trace(vel, solid, U)
-                title[] = "Cd = -"
+                title[] = "Współczynnik oporu: -"
                 status[] = "Model wczytany ($(count(solid)) komórek)"
             catch e
                 status[] = "Nie udało się wczytać modelu: " * first(sprint(showerror, e), 100)
@@ -356,7 +356,7 @@ function main()
             data[] = diff
             line_pts[] = p
             line_colors[] = c
-            title[] = "U = $U, Cd = $(round(F/(0.5f0*U^2*A), digits=2))"
+            title[] = "Prędkość wiatru: $U, współczynnik oporu: $(round(F/(0.5f0*U^2*A), digits=2))"
         end
         sleep(0.001)                    # oddaje czas oknu
     end
